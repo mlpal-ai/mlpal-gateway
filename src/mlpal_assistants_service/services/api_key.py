@@ -70,6 +70,13 @@ def _spawn(coro) -> None:
 
 # Redis key prefixes
 AUTH_CACHE_PREFIX = "auth:"
+# Schema version of a cached key record. Bump it whenever a field the request
+# path reads is added: an entry without the current version is a miss, so a
+# record written by the previous release (which lacks the field) is re-read
+# from the database instead of rebuilding the key with the field missing.
+# v2: capture_policy and expires_at. Without them a hit read capture_policy as
+# None ("inherit"), storing bodies for {"mode": "off"} keys.
+AUTH_CACHE_VERSION = 2
 LAST_USED_PREFIX = "auth_last_used:"
 
 
@@ -538,6 +545,11 @@ class APIKeyService:
                 return None
 
             obj = json.loads(data)
+            # Fail closed on an entry from another release or missing the
+            # capture policy: rebuilding it would read the policy as None,
+            # which inherits the deployment default instead of the key's own.
+            if obj.get("v") != AUTH_CACHE_VERSION or "capture_policy" not in obj:
+                return None
 
             # Check expiration (cached value might have expired since caching).
             # The serialized value is timezone-aware; comparing against naive
@@ -562,10 +574,14 @@ class APIKeyService:
             api_key.permissions = obj["permissions"]
             api_key.rate_limit_tier = obj["rate_limit_tier"]
             api_key.is_active = obj["is_active"]
+            api_key.expires_at = (
+                datetime.fromisoformat(obj["expires_at"]) if obj["expires_at"] else None
+            )
             # Policy fields ride the auth cache so enforcement needs no extra
-            # query on the hot path. .get() keeps old cache entries readable.
+            # query on the hot path.
             api_key.model_policy = obj.get("model_policy")
             api_key.budgets = obj.get("budgets")
+            api_key.capture_policy = obj["capture_policy"]
 
             return api_key
 
@@ -579,6 +595,7 @@ class APIKeyService:
         """Cache API key record in Redis."""
         try:
             data = {
+                "v": AUTH_CACHE_VERSION,
                 "id": key_record.id,
                 "user_id": key_record.user_id,
                 "key_hash": key_record.key_hash,
@@ -590,6 +607,7 @@ class APIKeyService:
                 "expires_at": key_record.expires_at.isoformat() if key_record.expires_at else None,
                 "model_policy": key_record.model_policy,
                 "budgets": key_record.budgets,
+                "capture_policy": key_record.capture_policy,
             }
             await self.redis.setex(
                 f"{AUTH_CACHE_PREFIX}{key_hash}",
